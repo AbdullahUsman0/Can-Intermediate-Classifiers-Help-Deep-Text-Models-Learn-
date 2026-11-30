@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+results/
+results_smoke_test/
+*.pt
+*.pth
+.ipynb_checkpoints/
+.vscode/
+.env
