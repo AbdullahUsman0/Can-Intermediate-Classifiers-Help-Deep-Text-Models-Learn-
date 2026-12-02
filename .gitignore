@@ -1,7 +1,11 @@
 __pycache__/
 *.py[cod]
 *$py.class
-results/
+results/*
+!results/results_table.csv
+!results/all_results_summary.json
+!results/plots/
+!results/plots/*.png
 results_smoke_test/
 *.pt
 *.pth

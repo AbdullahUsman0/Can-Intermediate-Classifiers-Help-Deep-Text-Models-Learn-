@@ -169,7 +169,7 @@ def plot_learning_curves(cfg: Config):
         ax.plot(epochs_a, [m["loss"] for m in aux_hist["val"]], label=f"Aux (λ={best_lam}) Val", color=COLORS[1])
         ax.set_xlabel("Epoch")
         ax.set_ylabel("Cross-Entropy Loss (Final Head)")
-        ax.set_title(f"Loss — {frac*100:.0f}% Training Data")
+        ax.set_title(f"Loss — {frac*100:.0f}% Data (Seed {seed})")
         ax.legend(fontsize=9)
 
         # ── F1 curves ──
@@ -180,7 +180,7 @@ def plot_learning_curves(cfg: Config):
         ax.plot(epochs_a, [m["macro_f1"] for m in aux_hist["val"]], label=f"Aux (λ={best_lam}) Val", color=COLORS[1])
         ax.set_xlabel("Epoch")
         ax.set_ylabel("Macro-F1")
-        ax.set_title(f"Macro-F1 — {frac*100:.0f}% Training Data")
+        ax.set_title(f"Macro-F1 — {frac*100:.0f}% Data (Seed {seed})")
         ax.legend(fontsize=9)
 
         plt.tight_layout()
@@ -235,7 +235,7 @@ def plot_gradient_flow(cfg: Config):
             ax.legend(fontsize=8)
 
         plt.suptitle(
-            f"Gradient Flow ({frac*100:.0f}% Data): Baseline vs. Auxiliary Supervision",
+            f"Gradient Flow ({frac*100:.0f}% Data, Seed {seed}): Baseline vs. Auxiliary Supervision",
             fontsize=14,
             y=1.02,
         )
@@ -250,10 +250,30 @@ def plot_gradient_flow(cfg: Config):
 #  4. CONVERGENCE SPEED
 # ══════════════════════════════════════════════════════════════════════════
 
+def _best_aux_lambda_across_seeds(cfg: Config, df: pd.DataFrame, frac: float):
+    """Select the best non-zero auxiliary weight across seeds using mean peak val Macro-F1."""
+    non_zero_lams = sorted(l for l in df[df["data_fraction"] == frac]["aux_weight"].unique() if l > 0)
+    if not non_zero_lams:
+        return None
+    best_lam = None
+    best_mean_val = -1.0
+    for lam in non_zero_lams:
+        peaks = []
+        for seed in cfg.seeds:
+            h = _load_run_history(cfg, seed, frac, lam)
+            if h and h.get("val"):
+                peaks.append(max(m["macro_f1"] for m in h["val"]))
+        if peaks and np.mean(peaks) > best_mean_val:
+            best_mean_val = float(np.mean(peaks))
+            best_lam = lam
+    return best_lam
+
+
 def plot_convergence_speed(cfg: Config):
     """
-    Bar chart: epochs-to-best-val-F1, baseline vs. best auxiliary,
-    grouped by data fraction.
+    2-panel convergence comparison grouped by data fraction:
+      Left:  Epochs for Aux to match Baseline's peak Val F1 vs. Baseline peak epoch.
+      Right: Epochs to reach each model's own Best Val F1 ceiling.
     """
     plots_dir = os.path.join(cfg.results_dir, "plots")
     os.makedirs(plots_dir, exist_ok=True)
@@ -264,48 +284,73 @@ def plot_convergence_speed(cfg: Config):
 
     fracs = sorted(df["data_fraction"].unique())
     baseline_epochs = []
-    aux_epochs = []
+    aux_own_epochs = []
+    aux_to_base_epochs = []
     aux_labels = []
 
     for frac in fracs:
         sub = df[df["data_fraction"] == frac]
         b_df = sub[sub["aux_weight"] == 0.0]
-        baseline_epochs.append(b_df["best_epoch"].mean() if not b_df.empty else 0.0)
+        base_best_mean = float(b_df["best_epoch"].mean()) if not b_df.empty else 0.0
+        baseline_epochs.append(base_best_mean)
 
-        # Best non-zero λ by mean test F1
-        non_zero = sub[sub["aux_weight"] > 0]
-        if not non_zero.empty:
-            best_lam = non_zero.groupby("aux_weight")["test_macro_f1"].mean().idxmax()
-            a = non_zero[non_zero["aux_weight"] == best_lam]["best_epoch"].mean()
-            aux_epochs.append(a)
+        best_lam = _best_aux_lambda_across_seeds(cfg, df, frac)
+        if best_lam is not None:
+            a = float(sub[sub["aux_weight"] == best_lam]["best_epoch"].mean())
+            aux_own_epochs.append(a)
             aux_labels.append(f"λ={best_lam}")
+
+            hits = []
+            for seed in cfg.seeds:
+                hb = _load_run_history(cfg, seed, frac, 0.0)
+                ha = _load_run_history(cfg, seed, frac, best_lam)
+                if hb and ha and hb.get("val") and ha.get("val"):
+                    base_peak = max(m["macro_f1"] for m in hb["val"])
+                    hit_ep = next(
+                        (i + 1 for i, m in enumerate(ha["val"]) if m["macro_f1"] >= base_peak),
+                        len(ha["val"]),
+                    )
+                    hits.append(hit_ep)
+            aux_to_base_epochs.append(float(np.mean(hits)) if hits else 0.0)
         else:
-            aux_epochs.append(0.0)
+            aux_own_epochs.append(0.0)
+            aux_to_base_epochs.append(0.0)
             aux_labels.append("N/A")
 
     x = np.arange(len(fracs))
     width = 0.35
 
-    fig, ax = plt.subplots(figsize=(10, 5))
-    ax.bar(x - width / 2, baseline_epochs, width, label="Baseline (λ=0)", color=COLORS[0])
-    aux_bars = ax.bar(x + width / 2, aux_epochs, width, label="Best Auxiliary", color=COLORS[1])
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
-    for bar, lbl in zip(aux_bars, aux_labels):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 0.3,
-            lbl,
-            ha="center",
-            va="bottom",
-            fontsize=9,
-        )
-
+    # Left: Epochs to match Baseline Peak Val F1
+    ax = axes[0]
+    bars_b0 = ax.bar(x - width / 2, baseline_epochs, width, label="Baseline (λ=0) Peak", color=COLORS[0])
+    bars_a0 = ax.bar(x + width / 2, aux_to_base_epochs, width, label="Aux to Match Baseline Peak", color=COLORS[1])
+    for b_bar, a_bar, lbl in zip(bars_b0, bars_a0, aux_labels):
+        ax.text(b_bar.get_x() + b_bar.get_width() / 2, b_bar.get_height() + 0.6, f"{b_bar.get_height():.1f}", ha="center", va="bottom", fontsize=9)
+        ax.text(a_bar.get_x() + a_bar.get_width() / 2, a_bar.get_height() + 0.6, f"{a_bar.get_height():.1f}\n({lbl})", ha="center", va="bottom", fontsize=8)
     ax.set_xlabel("Training Data Fraction")
-    ax.set_ylabel("Epochs to Best Val F1")
-    ax.set_title("Convergence Speed Comparison")
+    ax.set_ylabel("Epochs")
+    ax.set_title("Speed to Reach Baseline Peak Val F1 (Lower = Faster)")
     ax.set_xticks(x)
     ax.set_xticklabels([f"{f*100:.0f}%" for f in fracs])
-    ax.legend()
+    ax.set_ylim(0, max(baseline_epochs + aux_to_base_epochs, default=10) * 1.22)
+    ax.legend(fontsize=9)
+
+    # Right: Epochs to each model's own best Val F1
+    ax = axes[1]
+    bars_b1 = ax.bar(x - width / 2, baseline_epochs, width, label="Baseline (λ=0) Best", color=COLORS[0])
+    bars_a1 = ax.bar(x + width / 2, aux_own_epochs, width, label="Best Auxiliary Own Best", color=COLORS[1])
+    for b_bar, a_bar, lbl in zip(bars_b1, bars_a1, aux_labels):
+        ax.text(b_bar.get_x() + b_bar.get_width() / 2, b_bar.get_height() + 0.6, f"{b_bar.get_height():.1f}", ha="center", va="bottom", fontsize=9)
+        ax.text(a_bar.get_x() + a_bar.get_width() / 2, a_bar.get_height() + 0.6, f"{a_bar.get_height():.1f}\n({lbl})", ha="center", va="bottom", fontsize=8)
+    ax.set_xlabel("Training Data Fraction")
+    ax.set_ylabel("Epochs")
+    ax.set_title("Epochs to Reach Own Best Val F1 Ceiling")
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{f*100:.0f}%" for f in fracs])
+    ax.set_ylim(0, max(baseline_epochs + aux_own_epochs, default=10) * 1.22)
+    ax.legend(fontsize=9)
 
     plt.tight_layout()
     path = os.path.join(plots_dir, "convergence_speed.png")
@@ -363,6 +408,125 @@ def plot_lambda_sensitivity(cfg: Config):
 
 
 # ══════════════════════════════════════════════════════════════════════════
+#  6. SCARCITY GAIN & GRADIENT BOOST SUMMARY
+# ══════════════════════════════════════════════════════════════════════════
+
+def plot_scarcity_and_gradient_summary(cfg: Config):
+    """
+    Executive 2-panel summary:
+      Left:  Baseline vs. Best Auxiliary Test Macro-F1 across data fractions (+gain).
+      Right: Early-epoch (Ep 1-10) gradient L2 norm per LSTM layer on lowest data fraction.
+    """
+    plots_dir = os.path.join(cfg.results_dir, "plots")
+    os.makedirs(plots_dir, exist_ok=True)
+
+    df = _load_all_results(cfg)
+    if df.empty:
+        return
+
+    fracs = sorted(df["data_fraction"].unique())
+    base_means, base_stds = [], []
+    aux_means, aux_stds, aux_lams = [], [], []
+
+    for frac in fracs:
+        sub = df[df["data_fraction"] == frac]
+        b = sub[sub["aux_weight"] == 0.0]["test_macro_f1"] * 100
+        base_means.append(float(b.mean()) if not b.empty else 0.0)
+        base_stds.append(float(b.std()) if len(b) > 1 else 0.0)
+
+        best_lam = _best_aux_lambda_across_seeds(cfg, df, frac)
+        if best_lam is not None:
+            a = sub[sub["aux_weight"] == best_lam]["test_macro_f1"] * 100
+            aux_means.append(float(a.mean()))
+            aux_stds.append(float(a.std()) if len(a) > 1 else 0.0)
+            aux_lams.append(best_lam)
+        else:
+            aux_means.append(0.0)
+            aux_stds.append(0.0)
+            aux_lams.append(0.0)
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    # Left panel: F1 Gain across Data Scarcity
+    ax = axes[0]
+    x = np.arange(len(fracs))
+    width = 0.35
+    ax.bar(x - width / 2, base_means, width, yerr=base_stds, capsize=4, label="Baseline (λ=0)", color=COLORS[0])
+    bars_a = ax.bar(x + width / 2, aux_means, width, yerr=aux_stds, capsize=4, label="Best Auxiliary", color=COLORS[1])
+
+    for i, (bar, bm, am, a_sd, lam) in enumerate(zip(bars_a, base_means, aux_means, aux_stds, aux_lams)):
+        gain = am - bm
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            am + a_sd + 1.2,
+            f"+{gain:.2f}%\n(λ={lam})",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+            fontweight="bold",
+            color="#c0392b",
+        )
+
+    ax.set_xlabel("Training Data Fraction")
+    ax.set_ylabel("Test Macro-F1 (%)")
+    ax.set_title("Macro-F1 Gain by Data Scarcity (Mean ± Std)")
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{f*100:.0f}%" for f in fracs])
+    ax.set_ylim(0, 105)
+    ax.legend(loc="upper left", fontsize=9)
+
+    # Right panel: Early Gradient Norm Boost (Epochs 1-10) on lowest data fraction
+    ax = axes[1]
+    target_frac = fracs[0]
+    best_lam_low = aux_lams[0] if aux_lams[0] > 0 else 0.3
+    num_layers = cfg.num_lstm_layers
+    base_layer_norms, aux_layer_norms = [], []
+
+    for layer_idx in range(num_layers):
+        key = f"lstm_layer_{layer_idx}"
+        b_vals, a_vals = [], []
+        for seed in cfg.seeds:
+            hb = _load_run_history(cfg, seed, target_frac, 0.0)
+            ha = _load_run_history(cfg, seed, target_frac, best_lam_low)
+            if hb and hb.get("grad_norms"):
+                b_vals.append(float(np.mean([g.get(key, 0.0) for g in hb["grad_norms"][:10]])))
+            if ha and ha.get("grad_norms"):
+                a_vals.append(float(np.mean([g.get(key, 0.0) for g in ha["grad_norms"][:10]])))
+        base_layer_norms.append(float(np.mean(b_vals)) if b_vals else 0.0)
+        aux_layer_norms.append(float(np.mean(a_vals)) if a_vals else 0.0)
+
+    lx = np.arange(num_layers)
+    ax.bar(lx - width / 2, base_layer_norms, width, label="Baseline (λ=0)", color=COLORS[0])
+    bars_g = ax.bar(lx + width / 2, aux_layer_norms, width, label=f"Aux (λ={best_lam_low})", color=COLORS[1])
+    for bar, bv, av in zip(bars_g, base_layer_norms, aux_layer_norms):
+        if bv > 0:
+            ratio = av / bv
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                av + 0.02,
+                f"{ratio:.1f}x",
+                ha="center",
+                va="bottom",
+                fontsize=9,
+                fontweight="bold",
+            )
+
+    ax.set_xlabel("LSTM Layer (Aux Head Attached After Layer 2)")
+    ax.set_ylabel("Mean Gradient L2 Norm (Epochs 1–10)")
+    ax.set_title(f"Early Gradient Flow Boost ({target_frac*100:.0f}% Data)")
+    ax.set_xticks(lx)
+    ax.set_xticklabels([f"Layer {i+1}" for i in range(num_layers)])
+    ax.set_ylim(0, max(base_layer_norms + aux_layer_norms, default=1.0) * 1.2)
+    ax.legend(fontsize=9)
+
+    plt.tight_layout()
+    path = os.path.join(plots_dir, "scarcity_and_gradient_summary.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"  Saved: {path}")
+
+
+# ══════════════════════════════════════════════════════════════════════════
 #  RUN ALL ANALYSES
 # ══════════════════════════════════════════════════════════════════════════
 
@@ -389,6 +553,9 @@ def run_analysis(cfg: Config = None):
 
     print("\n-- Lambda Sensitivity --")
     plot_lambda_sensitivity(cfg)
+
+    print("\n-- Scarcity & Gradient Summary --")
+    plot_scarcity_and_gradient_summary(cfg)
 
     print(f"\nAll plots saved to: {os.path.join(cfg.results_dir, 'plots')}")
 
