@@ -12,3 +12,4 @@ results_smoke_test/
 .ipynb_checkpoints/
 .vscode/
 .env
+*.zip
